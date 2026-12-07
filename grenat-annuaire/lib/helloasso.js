@@ -24,12 +24,17 @@
 //  (si un seul adhérent correspond). À défaut, une fiche Adhérents est créée
 //  avec un message « à vérifier » dans « Autres réponses ».
 //
+//  Chaque paiement ajoute aussi une ligne dans la base « Cotisations »
+//  (historique : une ligne par adhérent et par année, pour les statistiques).
+//  Si la ligne existe déjà (même Réf. HelloAsso), rien n'est ajouté.
+//
 //  Variables Vercel : HELLOASSO_CLIENT_ID, HELLOASSO_CLIENT_SECRET
 // =============================================================================
 
 import { notion, val, chercherParEmail, chercherParNom, lirePage, BASE_ANNUAIRE, BASE_ADHERENTS } from './adhesions';
 
 const API = 'https://api.helloasso.com';
+const BASE_COTISATIONS = '42feef96524a81e3902feca6db9767fa';
 const ORGANISATION = 'grenat';
 
 let jeton = null; // { valeur, expire }
@@ -162,6 +167,13 @@ export async function traiterNotification(notif) {
     });
   }
 
+  // Historique des cotisations (une erreur ici ne bloque pas la validation)
+  try {
+    await ajouterCotisation(adh, commande, { cotisation, montant, date, cat: proprietes['Catégorie']?.select?.name });
+  } catch (e) {
+    console.error('Cotisations :', e.message);
+  }
+
   if (fiche) {
     await notion(`pages/${fiche.id}`, {
       method: 'PATCH',
@@ -170,4 +182,35 @@ export async function traiterNotification(notif) {
   }
 
   return { adherent: adh.id, fiche: fiche?.id || null, cotisation, valideJusquau };
+}
+
+async function ajouterCotisation(adh, commande, { cotisation, montant, date, cat }) {
+  const ref = String(commande.id);
+  const deja = await notion(`databases/${BASE_COTISATIONS}/query`, {
+    method: 'POST',
+    body: { filter: { property: 'Réf. HelloAsso', rich_text: { equals: ref } }, page_size: 1 },
+  });
+  if (deja.results.length) return;
+  const pr = adh.properties || {};
+  const nom = pr.Nom?.title?.map((t) => t.plain_text).join('') || commande.payer?.lastName || '';
+  const prenom = pr['Prénom']?.rich_text?.map((t) => t.plain_text).join('') || commande.payer?.firstName || '';
+  const categorie = cat || pr['Catégorie']?.select?.name || categorieCampagne(commande.formSlug);
+  const situation = pr.Situation?.select?.name;
+  await notion('pages', {
+    method: 'POST',
+    body: {
+      parent: { database_id: BASE_COTISATIONS },
+      properties: {
+        Cotisation: val.titre(`${cotisation} – ${nom} ${prenom}`.trim()),
+        'Adhérent': val.relation([adh.id]),
+        'Année': val.nombre(cotisation),
+        'Catégorie': val.choix(categorie),
+        Montant: val.nombre(montant),
+        'Date de paiement': val.date(date.slice(0, 10)),
+        'Moyen de paiement': val.choix('HelloAsso'),
+        ...(situation ? { Situation: val.choix(situation) } : {}),
+        'Réf. HelloAsso': val.texte(ref),
+      },
+    },
+  });
 }
