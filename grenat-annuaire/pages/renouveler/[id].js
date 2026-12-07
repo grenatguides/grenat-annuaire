@@ -1,12 +1,12 @@
-// Lien personnel de réadhésion : /renouveler/<id de la fiche Notion>
-// Lit la fiche annuaire du guide et redirige vers le formulaire Tally pré-rempli.
-// Le lien est envoyé individuellement par e-mail (Brevo) ; l'identifiant Notion
-// (32 caractères aléatoires) sert de clé : il n'est pas devinable.
+// Lien personnel de réadhésion : /renouveler/<id de la fiche Adhérents>
+// Lit les fiches du guide et redirige vers le formulaire Tally pré-rempli.
+// Voir lib/liens.js (identifiant secret, anciens liens acceptés jusqu'à fin février 2027
+// mais sans données privées).
 
 import { lireBase } from '../../lib/notion';
+import { resoudreLien } from '../../lib/liens';
 
 const TALLY_FORM = 'https://tally.so/r/zxpZ4M';
-const DATABASE_ID = '2eceef96524a80fe82d4cb73e9ba6ed0';
 
 const SITUATION_RENOUVELLEMENT = "Je renouvelle mon adhésion (j'étais adhérent·e en 2026)";
 
@@ -26,32 +26,40 @@ const COORDS = [
 
 const normId = (s) => String(s || '').replace(/-/g, '').toLowerCase();
 
-// Informations internes (adresse, carte pro…) lues dans la fiche Adhérents liée.
-// Elles ne sont jamais affichées sur le site : seulement pré-remplies dans le formulaire.
-async function lireAdherent(page) {
-  const lien = page.properties?.['Adhérent (interne)']?.relation?.[0]?.id;
-  const token = process.env.NOTION_ADHESIONS_TOKEN;
-  if (!lien || !token) return {};
-  try {
-    const r = await fetch(`https://api.notion.com/v1/pages/${normId(lien)}`, {
-      headers: { Authorization: `Bearer ${token}`, 'Notion-Version': '2022-06-28' },
-    });
-    if (!r.ok) return {};
-    const p = (await r.json()).properties || {};
-    const text = (f) => (f?.rich_text || []).map((t) => t.plain_text).join('').trim();
-    return {
-      adresse: text(p['Adresse']),
-      cp: text(p['Code Postal']),
-      ville: text(p['Ville']),
-      structure: text(p['Société']),
-      carte: text(p['N°carte de guide et année']),
-    };
-  } catch {
-    return {};
-  }
+// Informations internes (adresse, carte pro…) lues dans la fiche Adhérents.
+// Jamais affichées sur le site : seulement pré-remplies dans le formulaire.
+function lireAdherent(adh) {
+  if (!adh) return {};
+  const p = adh.properties || {};
+  const text = (f) => (f?.rich_text || f?.title || []).map((t) => t.plain_text).join('').trim();
+  return {
+    adresse: text(p['Adresse']),
+    cp: text(p['Code Postal']),
+    ville: text(p['Ville']),
+    structure: text(p['Société']),
+    carte: text(p['N°carte de guide et année']),
+  };
 }
 
-function buildParams(page, interne = {}) {
+// Membre sans fiche annuaire (affilié) : pré-remplissage depuis la fiche Adhérents
+function paramsAdherentSeul(adh) {
+  const p = adh.properties || {};
+  const text = (f) => (f?.rich_text || f?.title || []).map((t) => t.plain_text).join('').trim();
+  const values = {
+    guide_id: normId(adh.id),
+    situation: SITUATION_RENOUVELLEMENT,
+    nom: text(p['Nom']),
+    prenom: text(p['Prénom']),
+    email: p['Email']?.email || '',
+    tel: p['Numéro de téléphone']?.phone_number || '',
+    ...lireAdherent(adh),
+  };
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(values)) if (v) qs.set(k, v);
+  return qs.toString();
+}
+
+function buildParams(page, interne = {}, cle = '', ancien = false) {
   const p = page.properties;
   const text = (f) => (f?.rich_text || []).map((t) => t.plain_text).join('');
   const multi = (f) => (f?.multi_select || []).map((s) => s.name);
@@ -61,12 +69,13 @@ function buildParams(page, interne = {}) {
   const coords = COORDS.filter(([n]) => !masquees.includes(n)).map(([, t]) => t);
 
   const values = {
-    guide_id: normId(page.id),
+    guide_id: cle,
     situation: SITUATION_RENOUVELLEMENT,
     nom: (p['Nom']?.title || []).map((t) => t.plain_text).join(''),
     prenom: text(p['Prénom']),
-    email: p['Email']?.email || '',
-    tel: p['Téléphone']?.phone_number || '',
+    // Ancien lien (visible sur le site) : aucune coordonnée pré-remplie
+    email: ancien ? '' : p['Email']?.email || '',
+    tel: ancien ? '' : p['Téléphone']?.phone_number || '',
     base: lireBase(p),
     langues: list(multi(p['Langues'])),
     departements: list(multi(p['Départements'])),
@@ -103,26 +112,14 @@ export async function getServerSideProps({ params, res }) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Robots-Tag', 'noindex');
 
-  const id = normId(params.id);
-  if (!/^[0-9a-f]{32}$/.test(id)) return { props: { error: true } };
+  const lien = await resoudreLien(params.id);
+  if (!lien) return { props: { error: true } };
+  const { adh, fiche, ancien } = lien;
 
-  const r = await fetch(`https://api.notion.com/v1/pages/${id}`, {
-    headers: {
-      Authorization: `Bearer ${process.env.NOTION_TOKEN}`,
-      'Notion-Version': '2022-06-28',
-    },
-  });
-  if (!r.ok) return { props: { error: true } };
-  const page = await r.json();
-
-  // N'accepte que les fiches de la base annuaire, non archivées
-  if (page.archived || normId(page.parent?.database_id) !== DATABASE_ID) {
-    return { props: { error: true } };
-  }
-
-  return {
-    redirect: { destination: `${TALLY_FORM}?${buildParams(page, await lireAdherent(page))}`, permanent: false },
-  };
+  const qs = fiche
+    ? buildParams(fiche, ancien ? {} : lireAdherent(adh), ancien ? '' : normId(adh.id), ancien)
+    : paramsAdherentSeul(adh);
+  return { redirect: { destination: `${TALLY_FORM}?${qs}`, permanent: false } };
 }
 
 export default function Renouveler() {

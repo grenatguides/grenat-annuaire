@@ -399,15 +399,20 @@ export async function enregistrerReponse(payload) {
     else adherent['Autres réponses'] = val.texte([...autres, `Basé(e) à : ${base}`].join('\n'));
   }
 
-  // 1. Fiche annuaire : via le lien personnel, sinon par e-mail
-  let fiche = lu.caches.guide_id ? await lirePage(lu.caches.guide_id) : null;
+  // 1. Lien personnel : guide_id = identifiant (secret) de la fiche Adhérents.
+  //    Un identifiant de fiche annuaire (public) n'est jamais accepté ici : sinon
+  //    n'importe qui pourrait modifier la fiche d'un guide. Voir lib/liens.js.
+  let adh = lu.caches.guide_id ? await lirePage(lu.caches.guide_id) : null;
+  if (adh && normId(adh.parent?.database_id) !== BASE_ADHERENTS) adh = null;
+  let fiche = null;
+  const lienFiche = adh?.properties?.['Fiche annuaire']?.relation?.[0]?.id;
+  if (lienFiche) fiche = await lirePage(lienFiche);
   if (fiche && normId(fiche.parent?.database_id) !== BASE_ANNUAIRE) fiche = null;
-  if (!fiche) fiche = await chercherParEmail(BASE_ANNUAIRE, email);
 
-  // 2. Fiche adhérent : liée à la fiche annuaire, sinon par e-mail
-  let adh = null;
+  // 2. Sinon, par e-mail
+  if (!fiche) fiche = await chercherParEmail(BASE_ANNUAIRE, email);
   const lien = fiche?.properties?.['Adhérent (interne)']?.relation?.[0]?.id;
-  if (lien) adh = await lirePage(lien);
+  if (!adh && lien) adh = await lirePage(lien);
   if (!adh) adh = await chercherParEmail(BASE_ADHERENTS, email);
 
   // 3. Écriture fiche annuaire

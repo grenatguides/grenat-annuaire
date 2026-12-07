@@ -20,8 +20,9 @@
 //  « Prochaines visites » (••• de la base > Connexions).
 // =============================================================================
 
-import { notion, val, lireReponse, lirePage, norm, copierFichier, BASE_ANNUAIRE } from './adhesions';
+import { notion, val, lireReponse, lirePage, norm, copierFichier, BASE_ANNUAIRE, BASE_ADHERENTS } from './adhesions';
 import { imageNotion } from './notion';
+import { anciensLiensAcceptes } from './liens';
 
 export const BASE_VISITES = '2f1eef96524a80ceae24fd698eacc8f9';
 export const FORMULAIRE_VISITE = 'BEaZK4';
@@ -105,10 +106,20 @@ export async function enregistrerVisite(payload) {
     ...(lien ? { 'Lien de réservation': val.lien(lien) } : {}),
   };
 
-  // Rattachement au guide (uniquement une vraie fiche de l'annuaire)
-  const fiche = guideId ? await lirePage(guideId) : null;
+  // Rattachement au guide : guide_id = identifiant secret de sa fiche Adhérents
+  // (ancien identifiant de fiche annuaire accepté jusqu'à fin février 2027, voir lib/liens.js)
+  let fiche = null;
+  const source = guideId ? await lirePage(guideId) : null;
+  if (source && normId(source.parent?.database_id) === normId(BASE_ADHERENTS)) {
+    const lien = source.properties?.['Fiche annuaire']?.relation?.[0]?.id;
+    fiche = lien ? await lirePage(lien) : null;
+  } else if (source && anciensLiensAcceptes()) {
+    fiche = source;
+  }
   if (fiche && normId(fiche.parent?.database_id) === BASE_ANNUAIRE) {
     proprietes['Guides - Annuaire Public'] = val.relation([fiche.id]);
+  } else {
+    fiche = null;
   }
 
   if (Array.isArray(v.photo) && v.photo.length) {
